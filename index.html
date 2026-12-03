@@ -1,0 +1,223 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Flood simulation</title>
+<style>
+  :root { --bar: rgba(16, 28, 38, .72); --ink: #f2f6f8; --accent: #3aa6d8; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #b9cad6;
+    font: 15px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  canvas { display: block; touch-action: none; }
+  #msg { position: fixed; top: 14px; left: 14px; padding: 8px 12px; border-radius: 6px;
+    background: var(--bar); color: var(--ink); }
+  #msg:empty { display: none; }
+  #ui { position: fixed; left: 0; right: 0; bottom: 0; display: flex; gap: 14px; align-items: center;
+    padding: 12px 16px calc(12px + env(safe-area-inset-bottom, 0px)); background: var(--bar); color: var(--ink); }
+  #play { min-width: 72px; padding: 8px 14px; border: 0; border-radius: 6px; cursor: pointer;
+    background: var(--accent); color: #04202e; font: inherit; font-weight: 600; }
+  #play:focus-visible, #t:focus-visible { outline: 2px solid #fff; outline-offset: 3px; }
+  #t { flex: 1; accent-color: var(--accent); }
+  #ui label { display: flex; gap: 6px; align-items: center; cursor: pointer; }
+  #lbl { min-width: 64px; text-align: right; font-variant-numeric: tabular-nums; }
+</style>
+</head>
+<body>
+<div id="msg">Loading city…</div>
+<div id="ui">
+  <button id="play" type="button">Pause</button>
+  <input id="t" type="range" min="0" max="0" value="0" aria-label="Flood timeline">
+  <span id="lbl"></span>
+  <label><input type="checkbox" id="rain" checked> Rain</label>
+</div>
+
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+} }
+</script>
+
+<script type="module">
+import * as THREE from "three";
+import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
+import { DRACOLoader } from "three/addons/loaders/DRACOLoader.js";
+
+// ---- SETTINGS: edit these ---------------------------------------------------
+const CITY_URL    = "Barrio_Logan_city1.glb";
+const WATER_URL   = i => `water_frames/water_${String(i).padStart(3, "0")}.glb`;
+const WATER_COUNT = 63;                 // number of water_xxx.glb files you exported
+const FPS         = 10;                 // playback speed of the flood
+const FLOOD_URL   = "flood_surface.glb";  // animated flood plane (optional)
+const WATER_START = 100;                // first frame of your water export
+const CLIP_START  = 1;                  // first frame of the flood_surface animation you exported
+const STEP        = 4;                  // same STEP as in the Blender water export script
+const BLENDER_FPS = 24;                 // your Blender scene frame rate
+const HIDE        = ["domain", "rain", "emitter", "flood_surface"];  // removes any object whose name contains one of these (ignores case)
+// -----------------------------------------------------------------------------
+
+const msg = document.getElementById("msg");
+const btn = document.getElementById("play");
+const slider = document.getElementById("t");
+const lbl = document.getElementById("lbl");
+const rainBox = document.getElementById("rain");
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+document.body.prepend(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0xb9cad6);
+scene.add(new THREE.HemisphereLight(0xffffff, 0x667077, 1.8));
+const sun = new THREE.DirectionalLight(0xffffff, 1.6);
+sun.position.set(1, 2, 1.2);
+scene.add(sun);
+
+const camera = new THREE.PerspectiveCamera(50, innerWidth / innerHeight, 0.1, 1000);
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+
+const draco = new DRACOLoader().setDecoderPath(
+  "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/libs/draco/gltf/");
+const loader = new GLTFLoader().setDRACOLoader(draco);
+const load = url => new Promise((res, rej) => loader.load(url, res, undefined, rej));
+
+function strip(root) {
+  const remove = [];
+  root.traverse(o => {
+    const n = o.name.toLowerCase();
+    if (HIDE.some(h => n.includes(h.toLowerCase()))) remove.push(o);
+  });
+  remove.forEach(o => o.removeFromParent());
+}
+
+// City and water share Blender's coordinates, so they sit in one group
+// that is centred as a whole and stays aligned.
+const world = new THREE.Group();
+scene.add(world);
+const frames = [];
+let cur = 0, playing = true, acc = 0;
+let floodMixer = null, floodDur = 0;
+
+// Simple falling-rain streaks over the city area (toggle with the Rain checkbox)
+let rain = null, rainTop = 0, rainBottom = 0, rainSpeed = 0;
+function makeRain(box) {
+  const s = box.getSize(new THREE.Vector3()), n = 4000, d = s.length();
+  const streak = d * 0.006;
+  rainBottom = -s.y / 2; rainTop = rainBottom + d * 0.3; rainSpeed = d * 0.35;
+  const pos = new Float32Array(n * 6);
+  for (let i = 0; i < n; i++) {
+    const x = (Math.random() - 0.5) * s.x, z = (Math.random() - 0.5) * s.z;
+    const y = rainBottom + Math.random() * (rainTop - rainBottom);
+    pos.set([x, y, z, x, y + streak, z], i * 6);
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute("position", new THREE.BufferAttribute(pos, 3));
+  rain = new THREE.LineSegments(g, new THREE.LineBasicMaterial(
+    { color: 0xdff0fa, transparent: true, opacity: 0.55 }));
+  rain.frustumCulled = false;
+  rain.visible = rainBox.checked;
+  scene.add(rain);
+}
+function stepRain(dt) {
+  if (!rain || !rain.visible) return;
+  const p = rain.geometry.attributes.position, a = p.array, drop = rainSpeed * dt, span = rainTop - rainBottom;
+  for (let i = 0; i < a.length; i += 6) {
+    a[i + 1] -= drop; a[i + 4] -= drop;
+    if (a[i + 1] < rainBottom) { a[i + 1] += span; a[i + 4] += span; }
+  }
+  p.needsUpdate = true;
+}
+
+function show(i) {
+  frames[cur].visible = false;
+  cur = i;
+  frames[cur].visible = true;
+  slider.value = i;
+  lbl.textContent = `${i + 1} / ${frames.length}`;
+  if (floodMixer) floodMixer.setTime(THREE.MathUtils.clamp((WATER_START + i * STEP - CLIP_START) / BLENDER_FPS, 0, floodDur));
+}
+
+try {
+  const city = (await load(CITY_URL)).scene;
+  console.log("city.glb top-level objects:", city.children.length);
+  console.table(city.children.slice(0, 40).map(c => ({
+    name: c.name, type: c.type,
+    size: new THREE.Box3().setFromObject(c).getSize(new THREE.Vector3())
+      .toArray().map(v => Math.round(v)).join(" x ")
+  })));
+  strip(city);
+  world.add(city);
+
+  const box = new THREE.Box3().setFromObject(city);
+  const center = box.getCenter(new THREE.Vector3());
+  const size = box.getSize(new THREE.Vector3()).length();
+  world.position.set(-center.x, -center.y, -center.z);
+
+  camera.near = size / 1000;
+  camera.far = size * 20;
+  camera.updateProjectionMatrix();
+  camera.position.set(size * 0.45, size * 0.35, size * 0.45);
+  controls.maxDistance = size * 3;
+  controls.update();
+
+  const BATCH = 6;
+  for (let i = 0; i < WATER_COUNT; i += BATCH) {
+    const n = Math.min(BATCH, WATER_COUNT - i);
+    const batch = await Promise.all(
+      Array.from({ length: n }, (_, k) =>
+        load(WATER_URL(i + k)).then(g => g.scene).catch(() => null)));
+    batch.filter(Boolean).forEach(s => { s.visible = false; world.add(s); frames.push(s); });
+    msg.textContent = `Loading flood… ${i + n} / ${WATER_COUNT}`;
+  }
+  makeRain(box);
+  try {
+    const f = await load(FLOOD_URL);
+    world.add(f.scene);
+    if (f.animations.length) {
+      floodMixer = new THREE.AnimationMixer(f.scene);
+      floodDur = f.animations[0].duration;
+      floodMixer.clipAction(f.animations[0]).play();
+    }
+  } catch (e) { console.warn("Flood surface not loaded:", e.message); }
+
+  if (!frames.length) throw new Error("No water frames found at " + WATER_URL(0));
+
+  slider.max = frames.length - 1;
+  show(0);
+  msg.textContent = "";
+} catch (e) {
+  console.error(e);
+  msg.textContent = "Could not load the model: " + e.message;
+}
+
+rainBox.onchange = () => { if (rain) rain.visible = rainBox.checked; };
+btn.onclick = () => { playing = !playing; btn.textContent = playing ? "Pause" : "Play"; };
+slider.oninput = () => {
+  if (!frames.length) return;
+  playing = false; btn.textContent = "Play";
+  show(+slider.value);
+};
+
+const clock = new THREE.Clock();
+renderer.setAnimationLoop(() => {
+  const dt = clock.getDelta();
+  if (playing && frames.length) {
+    acc += dt;
+    if (acc >= 1 / FPS) { acc = 0; show((cur + 1) % frames.length); }
+  }
+  stepRain(dt);
+  controls.update();
+  renderer.render(scene, camera);
+});
+
+addEventListener("resize", () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+</script>
+</body>
+</html>
